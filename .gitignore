@@ -1,0 +1,4 @@
+scripts/notary.env
+dist/
+*.p8
+.DS_Store
