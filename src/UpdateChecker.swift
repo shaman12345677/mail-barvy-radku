@@ -1,8 +1,17 @@
 import AppKit
+import Foundation
 
-final class UpdateChecker: @unchecked Sendable {
+final class UpdateChecker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let repo = "shaman12345677/mail-barvy-radku"
     static let enabledKey = "update.enabled"
+    static let expectedAppName = "Mail barvy řádku.app"
+    static let expectedExecutable = "MailBarvyRadku"
+
+    /// Přesní hostitelé API / webu GitHubu.
+    private static let allowedDownloadHosts: Set<String> = [
+        "api.github.com",
+        "github.com"
+    ]
 
     static var updatesEnabled: Bool {
         get {
@@ -21,9 +30,10 @@ final class UpdateChecker: @unchecked Sendable {
 
     private let lock = NSLock()
     private var busy = false
-    private let session: URLSession
+    private var session: URLSession!
 
-    init() {
+    override init() {
+        super.init()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 600
@@ -31,7 +41,7 @@ final class UpdateChecker: @unchecked Sendable {
             "User-Agent": "MailBarvyRadku-Updater",
             "X-GitHub-Api-Version": "2022-11-28"
         ]
-        session = URLSession(configuration: config)
+        session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }
 
     func startAutomaticChecks(onStatus: @escaping (String) -> Void) {
@@ -128,6 +138,9 @@ final class UpdateChecker: @unchecked Sendable {
         guard let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest") else {
             throw UpdateError("Adresa GitHubu je neplatná.")
         }
+        guard Self.isAllowedDownloadURL(url) else {
+            throw UpdateError("API adresa není na allowlistu.")
+        }
         var request = URLRequest(url: url)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
@@ -151,34 +164,62 @@ final class UpdateChecker: @unchecked Sendable {
         let assets = root["assets"] as? [[String: Any]] ?? []
         for asset in assets {
             let name = asset["name"] as? String ?? ""
-            let lower = name.lowercased()
-            guard lower.hasSuffix("-mac.zip") || lower.hasSuffix("mac.zip") else { continue }
-            assetName = name
-            if let browser = asset["browser_download_url"] as? String {
-                assetURL = URL(string: browser)
+            guard Self.isSafeAssetName(name) else { continue }
+            if let browser = asset["browser_download_url"] as? String,
+               let candidate = URL(string: browser),
+               Self.isAllowedDownloadURL(candidate) {
+                assetName = name
+                assetURL = candidate
+                break
             }
-            break
         }
         return Release(tag: tag, version: Self.parseVersion(tag), assetURL: assetURL, assetName: assetName)
     }
 
     private func downloadAndInstall(assetURL: URL, assetName: String, tag: String) async throws {
+        guard Self.isAllowedDownloadURL(assetURL) else {
+            throw UpdateError("Adresa ke stažení není na allowlistu.")
+        }
+        guard Self.isSafeAssetName(assetName) else {
+            throw UpdateError("Jméno balíčku je neplatné.")
+        }
+
         let work = FileManager.default.temporaryDirectory
             .appendingPathComponent("mail-barvy-radku-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        var keepWorkDirectory = false
+        defer {
+            if !keepWorkDirectory {
+                try? FileManager.default.removeItem(at: work)
+            }
+        }
+
         let zipURL = work.appendingPathComponent(assetName)
+        let workPath = work.resolvingSymlinksInPath().standardizedFileURL.path
+        let zipPath = zipURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard zipPath.hasPrefix(workPath + "/") else {
+            throw UpdateError("Cíl zip souboru je mimo pracovní složku.")
+        }
+
         var request = URLRequest(url: assetURL)
-        if assetURL.host?.contains("api.github.com") == true {
+        if assetURL.host?.lowercased() == "api.github.com" {
             request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         }
         let (temp, response) = try await session.download(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             throw UpdateError("Stažení vrátilo \(status).")
+        }
+        if let finalURL = http?.url {
+            guard Self.isAllowedDownloadURL(finalURL) else {
+                throw UpdateError("Finální adresa stažení není na allowlistu.")
+            }
         }
         try FileManager.default.moveItem(at: temp, to: zipURL)
 
         let extract = work.appendingPathComponent("content", isDirectory: true)
+        try FileManager.default.createDirectory(at: extract, withIntermediateDirectories: true)
         let unzip = Process()
         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         unzip.arguments = ["-xk", zipURL.path, extract.path]
@@ -188,14 +229,21 @@ final class UpdateChecker: @unchecked Sendable {
             throw UpdateError("Zip se nepodařilo rozbalit.")
         }
 
+        try assertExtractedPathsSafe(root: extract)
+
         guard let source = findApp(in: extract) else {
             throw UpdateError("V archivu chybí aplikace.")
         }
-        guard let script = scriptURL(in: source) else {
-            throw UpdateError("Chybí aktualizace.sh.")
+        try assertPath(source, isInside: extract)
+        try verifyUpdateBundle(source)
+
+        // Spouštět jen důvěryhodný skript z už nainstalované aplikace, ne ze staženého zipu.
+        guard let trustedScript = Bundle.main.url(forResource: "aktualizace", withExtension: "sh"),
+              FileManager.default.fileExists(atPath: trustedScript.path) else {
+            throw UpdateError("Chybí důvěryhodný aktualizace.sh v instalaci.")
         }
         let runtimeScript = work.appendingPathComponent("aktualizace.sh")
-        try FileManager.default.copyItem(at: script, to: runtimeScript)
+        try FileManager.default.copyItem(at: trustedScript, to: runtimeScript)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtimeScript.path)
 
         let destination = Bundle.main.bundleURL
@@ -219,16 +267,134 @@ final class UpdateChecker: @unchecked Sendable {
         guard launcher.terminationStatus == 0 else {
             throw UpdateError("Nepodařilo se spustit aktualizaci.")
         }
+        // Skript běží na pozadí a potřebuje work/ (zdroj + skript) — nesmazat.
+        keepWorkDirectory = true
         log("Spuštěna aktualizace na \(tag).")
     }
 
+    // MARK: - URLSession redirects
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, Self.isAllowedDownloadURL(url) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    // MARK: - Validation helpers
+
+    static func isAllowedDownloadURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" else { return false }
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if allowedDownloadHosts.contains(host) { return true }
+        // CDN pro release assety (objects / release-assets / budoucí subdomény GitHubu).
+        if host == "githubusercontent.com" || host.hasSuffix(".githubusercontent.com") {
+            return true
+        }
+        return false
+    }
+
+    static func isSafeAssetName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 180 else { return false }
+        guard name.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else { return false }
+        let lower = name.lowercased()
+        return lower.hasSuffix("-mac.zip") || lower == "mac.zip"
+    }
+
+    private func assertExtractedPathsSafe(root: URL) throws {
+        let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: [],
+            errorHandler: { _, _ in true }
+        ) else {
+            throw UpdateError("Nelze procházet rozbalený archiv.")
+        }
+        while let item = enumerator.nextObject() as? URL {
+            let resolved = item.resolvingSymlinksInPath().standardizedFileURL.path
+            if resolved != rootPath && !resolved.hasPrefix(rootPath + "/") {
+                throw UpdateError("Archiv obsahuje soubory mimo cílovou složku.")
+            }
+        }
+    }
+
+    private func assertPath(_ url: URL, isInside root: URL) throws {
+        let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard path == rootPath || path.hasPrefix(rootPath + "/") else {
+            throw UpdateError("Aplikace v archivu je mimo cílovou složku.")
+        }
+    }
+
+    private func verifyUpdateBundle(_ app: URL) throws {
+        let verify = Process()
+        verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verify.arguments = ["--verify", "--deep", "--strict", app.path]
+        verify.standardOutput = Pipe()
+        verify.standardError = Pipe()
+        try verify.run()
+        verify.waitUntilExit()
+        guard verify.terminationStatus == 0 else {
+            throw UpdateError("Podpis aktualizace je neplatný.")
+        }
+
+        let newTeam = try teamIdentifier(of: app)
+        if let currentTeam = try? teamIdentifier(of: Bundle.main.bundleURL) {
+            guard newTeam == currentTeam else {
+                throw UpdateError("Team ID aktualizace neodpovídá nainstalované aplikaci.")
+            }
+        }
+
+        let spctl = Process()
+        spctl.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
+        spctl.arguments = ["--assess", "--type", "execute", app.path]
+        spctl.standardOutput = Pipe()
+        spctl.standardError = Pipe()
+        try spctl.run()
+        spctl.waitUntilExit()
+        guard spctl.terminationStatus == 0 else {
+            throw UpdateError("Gatekeeper aktualizaci odmítl (chybí notarizace?).")
+        }
+    }
+
+    private func teamIdentifier(of app: URL) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["-dv", "--verbose=2", app.path]
+        let err = Pipe()
+        process.standardOutput = Pipe()
+        process.standardError = err
+        try process.run()
+        process.waitUntilExit()
+        let text = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        for line in text.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("TeamIdentifier=") {
+                let value = String(line.dropFirst("TeamIdentifier=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.isEmpty || value == "not set" {
+                    throw UpdateError("Aplikace nemá Team ID.")
+                }
+                return value
+            }
+        }
+        throw UpdateError("Nepodařilo se přečíst Team ID.")
+    }
+
     private func findApp(in directory: URL) -> URL? {
-        let preferred = directory.appendingPathComponent("Mail barvy řádku.app")
-        if FileManager.default.fileExists(atPath: preferred.appendingPathComponent("Contents/MacOS/MailBarvyRadku").path) {
+        let preferred = directory.appendingPathComponent(Self.expectedAppName)
+        if isAppBundle(preferred) {
             return preferred
         }
         let children = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        if let match = children.first(where: isAppBundle) {
+        if let match = children.first(where: { isAppBundle($0) && $0.lastPathComponent == Self.expectedAppName }) {
             return match
         }
         for child in children {
@@ -244,13 +410,9 @@ final class UpdateChecker: @unchecked Sendable {
 
     private func isAppBundle(_ url: URL) -> Bool {
         url.pathExtension == "app" &&
-            FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/MacOS/MailBarvyRadku").path)
-    }
-
-    private func scriptURL(in app: URL) -> URL? {
-        let inApp = app.appendingPathComponent("Contents/Resources/aktualizace.sh")
-        if FileManager.default.fileExists(atPath: inApp.path) { return inApp }
-        return Bundle.main.url(forResource: "aktualizace", withExtension: "sh")
+            FileManager.default.fileExists(
+                atPath: url.appendingPathComponent("Contents/MacOS/\(Self.expectedExecutable)").path
+            )
     }
 
     private static func parseVersion(_ text: String) -> [Int]? {

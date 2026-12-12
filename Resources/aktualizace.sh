@@ -1,6 +1,8 @@
 #!/bin/sh
 # Nahradí nainstalovanou aplikaci rozbaleným vydáním a znovu ji spustí.
 # Použití: aktualizace.sh <zdroj.app> <cíl.app>
+# Skript musí pocházet z důvěryhodné (už nainstalované) aplikace — UpdateChecker
+# ho nebere ze staženého zipu.
 ZDROJ="${1:-}"
 CIL="${2:-}"
 LOG="$HOME/Library/Logs/mail-barvy-radku-update.log"
@@ -13,7 +15,7 @@ log() {
 fail() {
   log "$1"
   rm -f "$PAUSED"
-  if [ -d "$CIL/Contents/MacOS/MailBarvyRadku" ]; then
+  if [ -x "$CIL/Contents/MacOS/MailBarvyRadku" ]; then
     /usr/bin/open "$CIL" || true
   fi
   exit 1
@@ -24,8 +26,38 @@ case "$CIL" in
   *) fail "Cíl není aplikace: $CIL" ;;
 esac
 
-if [ ! -d "$ZDROJ/Contents/MacOS/MailBarvyRadku" ]; then
-  fail "Ve zdroji chybí Mail barvy řádku.app."
+case "$ZDROJ" in
+  *.app) ;;
+  *) fail "Zdroj není aplikace: $ZDROJ" ;;
+esac
+
+# Odmítni path traversal / neočekávané cesty se skrytými segmenty.
+case "$ZDROJ" in
+  *..*) fail "Zdrojová cesta obsahuje '..'." ;;
+esac
+case "$CIL" in
+  *..*) fail "Cílová cesta obsahuje '..'." ;;
+esac
+
+if [ ! -x "$ZDROJ/Contents/MacOS/MailBarvyRadku" ]; then
+  fail "Ve zdroji chybí spustitelný MailBarvyRadku."
+fi
+
+# Ověření codesign před výměnou (obrana do hloubky — UpdateChecker už ověřil).
+if ! /usr/bin/codesign --verify --deep --strict "$ZDROJ"; then
+  fail "Podpis zdroje je neplatný."
+fi
+
+SRC_TEAM="$(/usr/bin/codesign -dv --verbose=2 "$ZDROJ" 2>&1 | /usr/bin/awk -F= '/^TeamIdentifier=/{print $2; exit}')"
+DST_TEAM=""
+if [ -d "$CIL" ]; then
+  DST_TEAM="$(/usr/bin/codesign -dv --verbose=2 "$CIL" 2>&1 | /usr/bin/awk -F= '/^TeamIdentifier=/{print $2; exit}')"
+fi
+if [ -z "$SRC_TEAM" ] || [ "$SRC_TEAM" = "not set" ]; then
+  fail "Zdroj nemá Team ID."
+fi
+if [ -n "$DST_TEAM" ] && [ "$DST_TEAM" != "not set" ] && [ "$SRC_TEAM" != "$DST_TEAM" ]; then
+  fail "Team ID zdroje ($SRC_TEAM) neodpovídá cíli ($DST_TEAM)."
 fi
 
 mkdir -p "$(dirname "$PAUSED")" "$HOME/Library/Logs"
@@ -34,7 +66,7 @@ if [ -n "$MAILPID" ]; then
   printf '%s' "$MAILPID" > "$PAUSED"
 fi
 
-log "Aktualizace: $ZDROJ -> $CIL"
+log "Aktualizace: $ZDROJ -> $CIL (Team ID $SRC_TEAM)"
 i=0
 while /usr/bin/pgrep -xq MailBarvyRadku; do
   if [ "$i" -eq 5 ]; then
@@ -51,7 +83,10 @@ n=1
 while [ "$n" -le 8 ]; do
   /bin/rm -rf "$CIL"
   if /usr/bin/ditto "$ZDROJ" "$CIL"; then
-    /usr/bin/xattr -cr "$CIL" || true
+    # Bez xattr -cr: Gatekeeper/notarizace musí stačit; nesmíme maškírovat quarantine.
+    if ! /usr/bin/codesign --verify --deep --strict "$CIL"; then
+      fail "Po kopírování je podpis cíle neplatný."
+    fi
     log "Soubory nahrazeny, spouštím aplikaci."
     /usr/bin/open "$CIL"
     exit 0
