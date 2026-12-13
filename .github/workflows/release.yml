@@ -72,12 +72,13 @@ jobs:
         run: |
           zip="$(ls dist/*-mac.zip | head -1)"
           dmg="$(ls dist/*.dmg | head -1)"
-          if [[ -z "$zip" || ! -f "$zip" ]]; then
-            echo "Zip balíček nebyl vytvořen." >&2
+          sums="${GITHUB_WORKSPACE}/dist/SHA256SUMS"
+          if [[ -z "$zip" || ! -f "$zip" || ! -f "$sums" ]]; then
+            echo "Zip balíček nebo SHA256SUMS nebyl vytvořen." >&2
             exit 1
           fi
           tag="$GITHUB_REF_NAME"
-          gh release create "$tag" "$zip" "$dmg" --title "$tag" --notes "Sestavení pro macOS 13 a novější. První instalace z DMG, další verze se stáhnou ze souboru *-mac.zip."
+          gh release create "$tag" "$zip" "$dmg" "$sums" --title "$tag" --notes "Sestavení pro macOS 13 a novější. První instalace z DMG, autoaktualizace přes SHA256SUMS a notarizovaný podpis (preferuje DMG)."
 
       - name: Cleanup signing material
         if: always() && steps.secrets.outputs.ready == 'true'

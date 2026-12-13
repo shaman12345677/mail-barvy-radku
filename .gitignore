@@ -9,6 +9,8 @@ AuthKey*.p8
 *.mobileprovision
 *.provisionprofile
 .DS_Store
+__pycache__/
+*.pyc
 .env
 .env.*
 !.env.example

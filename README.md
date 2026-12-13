@@ -15,6 +15,6 @@ Soubor `instaluj.command` je **zastaralý** (ad-hoc podpis) a ve výchozím stav
 
 Aplikace se sama spustí, když otevřeš Mail, a skončí, když Mail zavřeš. V nabídce vlajky jde ikonu v horní liště schovat, hlídání pozastavit a aplikaci ukončit. Schovanou ikonu zapneš tak, že aplikaci otevřeš znovu.
 
-Jednou po startu a pak každý den se podívá na veřejné vydání [shaman12345677/mail-barvy-radku](https://github.com/shaman12345677/mail-barvy-radku). Když je na GitHubu novější verze, stáhne soubor `*-mac.zip` jen z důvěryhodných GitHub hostitelů, ověří codesign / Team ID / Gatekeeper a teprve pak se nahradí a znovu spustí. V nabídce je nainstalovaná verze, přepínač automatických aktualizací a položka Zkontrolovat aktualizace.
+Jednou po startu a pak každý den se podívá na veřejné vydání [shaman12345677/mail-barvy-radku](https://github.com/shaman12345677/mail-barvy-radku) (HTML `releases/latest` → `SHA256SUMS`, fallback GitHub API, **bez tokenu**). Když je novější verze, stáhne notarizovaný **DMG nebo `*-mac.zip`**, ověří SHA-256, codesign / Team ID / Gatekeeper, bezpečně rozbalí zip a teprve pak se nahradí. Release musí obsahovat soubor `SHA256SUMS`. V nabídce je verze, přepínač automatických aktualizací a Zkontrolovat aktualizace.
 
 Vyžaduje macOS 13 nebo novější.

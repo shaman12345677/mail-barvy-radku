@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "cursor/**"
+
+permissions:
+  contents: read
+
+jobs:
+  security-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Security smoke
+        run: bash ./scripts/security-smoke.sh
+
+  mac-compile:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift compile check
+        run: |
+          swiftc -O -target arm64-apple-macosx13.0 \
+            -framework AppKit -framework Foundation \
+            -o /tmp/MailBarvyRadku-check \
+            src/main.swift src/UpdateChecker.swift src/GitHubAnonymousReleases.swift
+          file /tmp/MailBarvyRadku-check

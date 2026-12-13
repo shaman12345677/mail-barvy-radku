@@ -27,8 +27,9 @@ fi
 rm -rf "$DIST"
 mkdir -p "$DIST/icon.iconset" "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Library/LaunchAgents"
 
-swiftc -O -target arm64-apple-macosx13.0 -o "$DIST/bin-arm64" "$ROOT/src/main.swift" "$ROOT/src/UpdateChecker.swift"
-swiftc -O -target x86_64-apple-macosx13.0 -o "$DIST/bin-x64" "$ROOT/src/main.swift" "$ROOT/src/UpdateChecker.swift"
+SWIFT_SRC=("$ROOT/src/main.swift" "$ROOT/src/UpdateChecker.swift" "$ROOT/src/GitHubAnonymousReleases.swift")
+swiftc -O -target arm64-apple-macosx13.0 -o "$DIST/bin-arm64" "${SWIFT_SRC[@]}"
+swiftc -O -target x86_64-apple-macosx13.0 -o "$DIST/bin-x64" "${SWIFT_SRC[@]}"
 lipo -create "$DIST/bin-arm64" "$DIST/bin-x64" -output "$APP/Contents/MacOS/MailBarvyRadku"
 
 cp "$ROOT/build/Info.plist" "$APP/Contents/Info.plist"
@@ -38,6 +39,7 @@ fi
 cp "$ROOT/build/cz.samekt.mail-barvy-radku.watch.plist" "$APP/Contents/Library/LaunchAgents/"
 cp "$ROOT/Resources/"*.applescript "$APP/Contents/Resources/"
 cp "$ROOT/Resources/aktualizace.sh" "$APP/Contents/Resources/"
+cp "$ROOT/scripts/safe-unzip.py" "$APP/Contents/Resources/"
 chmod +x "$APP/Contents/Resources/aktualizace.sh"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
@@ -81,5 +83,11 @@ ditto -c -k --keepParent "$APP" "$MACZIP"
 mkdir -p "$ROOT/dist"
 cp "$DMG" "$ROOT/dist/Mail-barvy-radku.dmg"
 cp "$MACZIP" "$ROOT/dist/Mail-barvy-radku-${VERSION}-mac.zip"
+SUMS="$ROOT/dist/SHA256SUMS"
+{
+  shasum -a 256 "$ROOT/dist/Mail-barvy-radku.dmg" | awk '{print $1 "  Mail-barvy-radku.dmg"}'
+  shasum -a 256 "$ROOT/dist/Mail-barvy-radku-${VERSION}-mac.zip" | awk -v n="Mail-barvy-radku-${VERSION}-mac.zip" '{print $1 "  " n}'
+} > "$SUMS"
 echo "DMG=$ROOT/dist/Mail-barvy-radku.dmg"
 echo "UPDATE_ZIP=$ROOT/dist/Mail-barvy-radku-${VERSION}-mac.zip"
+echo "SHA256SUMS=$SUMS"

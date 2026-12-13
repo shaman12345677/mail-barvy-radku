@@ -26,6 +26,14 @@ case "$CIL" in
   *) fail "Cíl není aplikace: $CIL" ;;
 esac
 
+case "$CIL" in
+  /Applications/*)
+    if [ "${MAIL_BARVY_RADKU_BLOCK_APPS_UPDATE:-}" = "1" ] || [ "${CI:-}" = "true" ]; then
+      fail "Test režim: aktualizace v /Applications je zakázaná."
+    fi
+    ;;
+esac
+
 case "$ZDROJ" in
   *.app) ;;
   *) fail "Zdroj není aplikace: $ZDROJ" ;;
