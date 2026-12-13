@@ -291,8 +291,16 @@ enum GitHubAnonymousReleases {
                 current = nextURL
                 continue
             }
-            if res.statusCode == 200 {
-                return try tagFromReleasesURL(current)
+            if (200..<300).contains(res.statusCode) {
+                // URLSession automaticky sleduje redirect — tag je v res.url, ne v původním …/latest.
+                for candidate in [res.url, current] {
+                    if let tag = try? tagFromReleasesURL(candidate) {
+                        return tag
+                    }
+                }
+                throw ReleaseError.message(
+                    "Nepodařilo se zjistit tag z finální adresy \(res.url.absoluteString)."
+                )
             }
             throw ReleaseError.message("Nelze načíst releases/latest (HTTP \(res.statusCode)).")
         }
@@ -491,23 +499,34 @@ enum GitHubAnonymousReleases {
 
   // MARK: - Helpers
 
-    private static func assertRepoScoped(_ url: URL) throws {
+    /// Ověří, že URL patří našemu GitHub repu (web i API cesty).
+    static func assertRepoScoped(_ url: URL) throws {
         guard isAllowedURL(url) else {
             throw ReleaseError.message("Nepovolený hostitel aktualizace: \(url.host ?? "?").")
         }
         let host = url.host?.lowercased() ?? ""
-        if host == "github.com" || host == "api.github.com" {
-            let parts = url.path.split(separator: "/").map(String.init)
+        let parts = url.path.split(separator: "/").map(String.init)
+        if host == "api.github.com" {
+            // /repos/<owner>/<repo>/releases/latest
+            guard parts.count >= 3, parts[0].lowercased() == "repos" else { return }
+            let o = parts[1].lowercased()
+            let r = parts[2].lowercased().replacingOccurrences(of: ".git", with: "")
+            guard o == owner.lowercased(), r == repo.lowercased() else {
+                throw ReleaseError.message("Aktualizace musí pocházet z \(repoFull).")
+            }
+            return
+        }
+        if host == "github.com" {
             guard parts.count >= 2 else { return }
             let o = parts[0].lowercased()
-            let r = parts[1].lowercased()
-            guard o == owner.lowercased(), r == repo.lowercased() || r == "\(repo).git" else {
+            let r = parts[1].lowercased().replacingOccurrences(of: ".git", with: "")
+            guard o == owner.lowercased(), r == repo.lowercased() else {
                 throw ReleaseError.message("Aktualizace musí pocházet z \(repoFull).")
             }
         }
     }
 
-    private static func tagFromReleasesURL(_ url: URL) throws -> String {
+    static func tagFromReleasesURL(_ url: URL) throws -> String {
         let path = url.path
         guard let range = path.range(of: "/releases/tag/") else {
             throw ReleaseError.message("Nepodařilo se zjistit tag z \(url.absoluteString).")

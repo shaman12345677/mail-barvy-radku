@@ -46,6 +46,9 @@ else
   exit 1
 fi
 
+echo "==> updater logic smoke (redirect + API scope)"
+python3 "$ROOT/scripts/updater-logic-smoke.py"
+
 echo "==> asset name rules (python)"
 python3 <<'PY'
 import re
