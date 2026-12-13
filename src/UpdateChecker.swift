@@ -21,7 +21,7 @@ final class UpdateChecker: NSObject, URLSessionTaskDelegate, @unchecked Sendable
 
     private let lock = NSLock()
     private var busy = false
-    private let session: URLSession
+    private var session: URLSession!
 
     override init() {
         super.init()
