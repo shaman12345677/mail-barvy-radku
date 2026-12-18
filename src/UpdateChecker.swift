@@ -1,7 +1,7 @@
 import AppKit
+import Foundation
 
-final class UpdateChecker: @unchecked Sendable {
-    static let repo = "shaman12345677/mail-barvy-radku"
+final class UpdateChecker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let enabledKey = "update.enabled"
 
     static var updatesEnabled: Bool {
@@ -16,22 +16,24 @@ final class UpdateChecker: @unchecked Sendable {
 
     static var currentVersionText: String {
         let raw = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
-        return text(from: parseVersion(raw) ?? [0, 0, 0])
+        return text(from: GitHubAnonymousReleases.parseVersion(raw) ?? [0, 0, 0])
     }
 
     private let lock = NSLock()
     private var busy = false
-    private let session: URLSession
+    private var session: URLSession!
 
-    init() {
+    override init() {
+        super.init()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 600
         config.httpAdditionalHeaders = [
             "User-Agent": "MailBarvyRadku-Updater",
-            "X-GitHub-Api-Version": "2022-11-28"
+            "X-GitHub-Api-Version": "2022-11-28",
         ]
-        session = URLSession(configuration: config)
+        config.urlCredentialStorage = nil
+        session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }
 
     func startAutomaticChecks(onStatus: @escaping (String) -> Void) {
@@ -73,9 +75,7 @@ final class UpdateChecker: @unchecked Sendable {
     private func schedule(after seconds: TimeInterval, onStatus: @escaping (String) -> Void) {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) { [weak self] in
             self?.check(manual: false) { message, installing in
-                if installing {
-                    onStatus(message)
-                }
+                if installing { onStatus(message) }
             }
             self?.schedule(after: 24 * 60 * 60, onStatus: onStatus)
         }
@@ -87,118 +87,83 @@ final class UpdateChecker: @unchecked Sendable {
             return ("Automatické aktualizace jsou vypnuté.", false)
         }
 
-        let current = Self.parseVersion(Self.currentVersionText) ?? [0, 0, 0]
-        log("Kontrola aktualizací pro \(Self.repo), nainstalováno \(Self.text(from: current)).")
+        let current = Self.currentVersionText
+        log("Kontrola aktualizací pro \(GitHubAnonymousReleases.repoFull), nainstalováno \(current).")
 
-        let fetched: Release
+        let offer: GitHubAnonymousReleases.Offer
         do {
-            fetched = try await fetchLatest()
+            guard let found = try await GitHubAnonymousReleases.lookupOffer(currentVersion: current) else {
+                let message = "Máte aktuální verzi \(current)."
+                log(message)
+                return (message, false)
+            }
+            offer = found
         } catch {
-            log("Nepodařilo se načíst release: \(error.localizedDescription)")
-            return (error.localizedDescription, false)
-        }
-
-        guard let latest = fetched.version else {
-            return ("Release má neplatný tag (\(fetched.tag)).", false)
-        }
-        if !isNewer(latest, than: current) {
-            let message = "Máte aktuální verzi \(Self.text(from: current))."
-            log("\(message) Nejnovější je \(Self.text(from: latest)).")
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            log("Nepodařilo se načíst release: \(message)")
             return (message, false)
         }
-        guard let assetURL = fetched.assetURL, let assetName = fetched.assetName else {
-            log("Release \(fetched.tag) nemá zip balíček.")
-            return ("Release \(fetched.tag) nemá zip balíček.", false)
-        }
 
-        log("Stahuji aktualizaci \(fetched.tag).")
+        log("Stahuji \(offer.assetName) pro \(offer.tag).")
         do {
-            try await downloadAndInstall(assetURL: assetURL, assetName: assetName, tag: fetched.tag)
+            try await downloadAndInstall(offer: offer)
         } catch {
-            log("Aktualizace selhala: \(error.localizedDescription)")
-            return ("Aktualizace selhala: \(error.localizedDescription)", false)
+            let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            log("Aktualizace selhala: \(text)")
+            return ("Aktualizace selhala: \(text)", false)
         }
 
-        let message = "Instaluji verzi \(Self.text(from: latest)). Aplikace se za chvíli restartuje."
+        let message = "Instaluji verzi \(offer.version). Aplikace se za chvíli restartuje."
         log(message)
         return (message, true)
     }
 
-    private func fetchLatest() async throws -> Release {
-        guard let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest") else {
-            throw UpdateError("Adresa GitHubu je neplatná.")
+    private func downloadAndInstall(offer: GitHubAnonymousReleases.Offer) async throws {
+        guard GitHubAnonymousReleases.isAllowedURL(offer.assetURL) else {
+            throw UpdateError("Adresa ke stažení není na allowlistu.")
         }
-        var request = URLRequest(url: url)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 404 {
-            throw UpdateError("GitHub vrátil 404 — repo nebo release neexistuje, případně ještě není veřejné.")
-        }
-        if status == 403 {
-            throw UpdateError("GitHub API odmítlo požadavek (limit). Zkuste to později.")
-        }
-        if !(200..<300).contains(status) {
-            throw UpdateError("GitHub API odpovědělo \(status).")
+        guard GitHubAnonymousReleases.isSafeAssetName(offer.assetName) else {
+            throw UpdateError("Neplatný název balíčku.")
         }
 
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw UpdateError("GitHub vrátil nečitelnou odpověď.")
-        }
-        let tag = root["tag_name"] as? String ?? ""
-        var assetURL: URL?
-        var assetName: String?
-        let assets = root["assets"] as? [[String: Any]] ?? []
-        for asset in assets {
-            let name = asset["name"] as? String ?? ""
-            let lower = name.lowercased()
-            guard lower.hasSuffix("-mac.zip") || lower.hasSuffix("mac.zip") else { continue }
-            assetName = name
-            if let browser = asset["browser_download_url"] as? String {
-                assetURL = URL(string: browser)
-            }
-            break
-        }
-        return Release(tag: tag, version: Self.parseVersion(tag), assetURL: assetURL, assetName: assetName)
-    }
-
-    private func downloadAndInstall(assetURL: URL, assetName: String, tag: String) async throws {
         let work = FileManager.default.temporaryDirectory
             .appendingPathComponent("mail-barvy-radku-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        let zipURL = work.appendingPathComponent(assetName)
-        var request = URLRequest(url: assetURL)
-        if assetURL.host?.contains("api.github.com") == true {
-            request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
-        }
-        let (temp, response) = try await session.download(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else {
-            throw UpdateError("Stažení vrátilo \(status).")
-        }
-        try FileManager.default.moveItem(at: temp, to: zipURL)
-
-        let extract = work.appendingPathComponent("content", isDirectory: true)
-        let unzip = Process()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        unzip.arguments = ["-xk", zipURL.path, extract.path]
-        try unzip.run()
-        unzip.waitUntilExit()
-        guard unzip.terminationStatus == 0 else {
-            throw UpdateError("Zip se nepodařilo rozbalit.")
+        var keepWorkDirectory = false
+        defer {
+            if !keepWorkDirectory { try? FileManager.default.removeItem(at: work) }
         }
 
-        guard let source = findApp(in: extract) else {
-            throw UpdateError("V archivu chybí aplikace.")
+        let packageURL = work.appendingPathComponent(offer.assetName)
+        try await downloadAsset(from: offer.assetURL, to: packageURL)
+
+        let actual = try GitHubAnonymousReleases.sha256Hex(of: packageURL).lowercased()
+        guard actual == offer.sha256.lowercased() else {
+            throw UpdateError("SHA-256 staženého souboru neodpovídá SHA256SUMS (očekáváno \(offer.sha256.prefix(12))…).")
         }
-        guard let script = scriptURL(in: source) else {
-            throw UpdateError("Chybí aktualizace.sh.")
+
+        let source = try GitHubAnonymousReleases.unpackedApp(package: packageURL, work: work)
+        try verifyUpdateBundle(source)
+
+        guard let trustedScript = Bundle.main.url(forResource: "aktualizace", withExtension: "sh"),
+              FileManager.default.fileExists(atPath: trustedScript.path) else {
+            throw UpdateError("Chybí důvěryhodný aktualizace.sh v instalaci.")
         }
         let runtimeScript = work.appendingPathComponent("aktualizace.sh")
-        try FileManager.default.copyItem(at: script, to: runtimeScript)
+        try FileManager.default.copyItem(at: trustedScript, to: runtimeScript)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtimeScript.path)
 
-        let destination = Bundle.main.bundleURL
+        let destination = installDestinationURL()
+        if destination.path.hasPrefix("/Applications/") {
+            if ProcessInfo.processInfo.environment["MAIL_BARVY_RADKU_BLOCK_APPS_UPDATE"] == "1"
+                || ProcessInfo.processInfo.environment["CI"] == "true" {
+                throw UpdateError(
+                    "Test režim: aktualizace aplikace v /Applications je zakázaná. " +
+                    "Spusť kopii mimo /Applications nebo nastav MAIL_BARVY_RADKU_UPDATE_DEST."
+                )
+            }
+        }
+
         let logURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/mail-barvy-radku-update.log")
         let launcher = Process()
@@ -210,7 +175,7 @@ final class UpdateChecker: @unchecked Sendable {
             runtimeScript.path,
             source.path,
             destination.path,
-            logURL.path
+            logURL.path,
         ]
         launcher.standardOutput = FileHandle.nullDevice
         launcher.standardError = FileHandle.nullDevice
@@ -219,66 +184,127 @@ final class UpdateChecker: @unchecked Sendable {
         guard launcher.terminationStatus == 0 else {
             throw UpdateError("Nepodařilo se spustit aktualizaci.")
         }
-        log("Spuštěna aktualizace na \(tag).")
+        keepWorkDirectory = true
+        log("Spuštěna aktualizace \(offer.tag) → \(destination.path)")
     }
 
-    private func findApp(in directory: URL) -> URL? {
-        let preferred = directory.appendingPathComponent("Mail barvy řádku.app")
-        if FileManager.default.fileExists(atPath: preferred.appendingPathComponent("Contents/MacOS/MailBarvyRadku").path) {
-            return preferred
+    private func downloadAsset(from url: URL, to dest: URL) async throws {
+        var request = URLRequest(url: url)
+        request.setValue("MailBarvyRadku-Updater", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        request.setValue(nil, forHTTPHeaderField: "Authorization")
+
+        let (temp, response) = try await session.download(for: request)
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        if status == 401 || status == 403 {
+            var retry = URLRequest(url: url)
+            retry.setValue("MailBarvyRadku-Updater", forHTTPHeaderField: "User-Agent")
+            retry.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+            let (temp2, response2) = try await session.download(for: retry)
+            let code2 = (response2 as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code2) else {
+                throw UpdateError("Stažení vrátilo \(code2).")
+            }
+            if let final = (response2 as? HTTPURLResponse)?.url,
+               !GitHubAnonymousReleases.isAllowedURL(final) {
+                throw UpdateError("Finální adresa není na allowlistu.")
+            }
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: temp2, to: dest)
+            return
         }
-        let children = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        if let match = children.first(where: isAppBundle) {
-            return match
+        guard (200..<300).contains(status) else {
+            throw UpdateError("Stažení vrátilo \(status).")
         }
-        for child in children {
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: child.path, isDirectory: &isDir), isDir.boolValue else { continue }
-            if child.pathExtension == "app" { continue }
-            if let nested = findApp(in: child) {
-                return nested
+        if let final = http?.url, !GitHubAnonymousReleases.isAllowedURL(final) {
+            throw UpdateError("Finální adresa není na allowlistu.")
+        }
+        try? FileManager.default.removeItem(at: dest)
+        try FileManager.default.moveItem(at: temp, to: dest)
+    }
+
+    private func installDestinationURL() -> URL {
+        if let raw = ProcessInfo.processInfo.environment["MAIL_BARVY_RADKU_UPDATE_DEST"],
+           !raw.isEmpty {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+        }
+        return Bundle.main.bundleURL
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, GitHubAnonymousReleases.isAllowedURL(url) else {
+            completionHandler(nil)
+            return
+        }
+        var clean = request
+        clean.setValue(nil, forHTTPHeaderField: "Authorization")
+        completionHandler(clean)
+    }
+
+    private func verifyUpdateBundle(_ app: URL) throws {
+        let verify = Process()
+        verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verify.arguments = ["--verify", "--deep", "--strict", app.path]
+        verify.standardOutput = Pipe()
+        verify.standardError = Pipe()
+        try verify.run()
+        verify.waitUntilExit()
+        guard verify.terminationStatus == 0 else {
+            throw UpdateError("Podpis aktualizace je neplatný.")
+        }
+
+        let newTeam = try teamIdentifier(of: app)
+        if let currentTeam = try? teamIdentifier(of: Bundle.main.bundleURL) {
+            guard newTeam == currentTeam else {
+                throw UpdateError("Team ID aktualizace neodpovídá nainstalované aplikaci.")
             }
         }
-        return nil
-    }
 
-    private func isAppBundle(_ url: URL) -> Bool {
-        url.pathExtension == "app" &&
-            FileManager.default.fileExists(atPath: url.appendingPathComponent("Contents/MacOS/MailBarvyRadku").path)
-    }
-
-    private func scriptURL(in app: URL) -> URL? {
-        let inApp = app.appendingPathComponent("Contents/Resources/aktualizace.sh")
-        if FileManager.default.fileExists(atPath: inApp.path) { return inApp }
-        return Bundle.main.url(forResource: "aktualizace", withExtension: "sh")
-    }
-
-    private static func parseVersion(_ text: String) -> [Int]? {
-        var raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.lowercased().hasPrefix("v") { raw.removeFirst() }
-        let pieces = raw.split(separator: ".")
-        guard (1...3).contains(pieces.count) else { return nil }
-        var numbers: [Int] = []
-        for piece in pieces {
-            guard let number = Int(piece), number >= 0 else { return nil }
-            numbers.append(number)
+        let spctl = Process()
+        spctl.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
+        spctl.arguments = ["--assess", "--type", "execute", app.path]
+        spctl.standardOutput = Pipe()
+        spctl.standardError = Pipe()
+        try spctl.run()
+        spctl.waitUntilExit()
+        guard spctl.terminationStatus == 0 else {
+            throw UpdateError("Gatekeeper aktualizaci odmítl (chybí notarizace?).")
         }
-        while numbers.count < 3 { numbers.append(0) }
-        return numbers
+    }
+
+    private func teamIdentifier(of app: URL) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["-dv", "--verbose=2", app.path]
+        let err = Pipe()
+        process.standardOutput = Pipe()
+        process.standardError = err
+        try process.run()
+        process.waitUntilExit()
+        let text = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        for line in text.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("TeamIdentifier=") {
+                let value = String(line.dropFirst("TeamIdentifier=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.isEmpty || value == "not set" {
+                    throw UpdateError("Aplikace nemá Team ID.")
+                }
+                return value
+            }
+        }
+        throw UpdateError("Nepodařilo se přečíst Team ID.")
     }
 
     private static func text(from version: [Int]) -> String {
         let parts = version.count >= 3 ? version : version + Array(repeating: 0, count: 3 - version.count)
         return "\(parts[0]).\(parts[1]).\(parts[2])"
-    }
-
-    private func isNewer(_ latest: [Int], than current: [Int]) -> Bool {
-        for index in 0..<3 {
-            let left = index < latest.count ? latest[index] : 0
-            let right = index < current.count ? current[index] : 0
-            if left != right { return left > right }
-        }
-        return false
     }
 
     private func log(_ text: String) {
@@ -294,13 +320,6 @@ final class UpdateChecker: @unchecked Sendable {
         } else {
             try? data.write(to: url)
         }
-    }
-
-    private struct Release {
-        var tag: String
-        var version: [Int]?
-        var assetURL: URL?
-        var assetName: String?
     }
 
     private struct UpdateError: LocalizedError {

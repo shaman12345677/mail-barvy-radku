@@ -44,7 +44,14 @@ on syncMail()
 					set targetColor to gray
 				end if
 			else
-				set targetColor to none
+				set level to my priorityLevel(my headerText(msg, "X-Priority"), my headerText(msg, "Importance"), my headerText(msg, "X-MSMail-Priority"))
+				if level is "high" then
+					set targetColor to red
+				else if level is "low" then
+					set targetColor to gray
+				else
+					set targetColor to none
+				end if
 			end if
 			if targetColor is not missing value then
 				if currentColor is not targetColor then
@@ -71,6 +78,7 @@ on syncMail()
 end syncMail
 
 on paintInboxMismatches()
+	set cutoff to (current date) - 2 * days
 	tell application "Mail"
 		set n to 0
 		set batch to messages of inbox whose flag index is 0 and background color is not red
@@ -108,14 +116,62 @@ on paintInboxMismatches()
 			set background color of msg to gray
 			set n to n + 1
 		end repeat
-		set batch to messages of inbox whose flagged status is false and background color is not none
-		repeat with msg in batch
-			set background color of msg to none
-			set n to n + 1
+		set recent to messages of inbox whose flagged status is false and date received > cutoff
+		repeat with msg in recent
+			set wanted to none
+			set level to my priorityLevel(my headerText(msg, "X-Priority"), my headerText(msg, "Importance"), my headerText(msg, "X-MSMail-Priority"))
+			if level is "high" then set wanted to red
+			if level is "low" then set wanted to gray
+			if background color of msg is not wanted then
+				set background color of msg to wanted
+				set n to n + 1
+			end if
+		end repeat
+		set colored to messages of inbox whose flagged status is false and background color is not none
+		repeat with msg in colored
+			set wanted to none
+			set level to my priorityLevel(my headerText(msg, "X-Priority"), my headerText(msg, "Importance"), my headerText(msg, "X-MSMail-Priority"))
+			if level is "high" then set wanted to red
+			if level is "low" then set wanted to gray
+			if background color of msg is not wanted then
+				set background color of msg to wanted
+				set n to n + 1
+			end if
 		end repeat
 		return n
 	end tell
 end paintInboxMismatches
+
+on headerText(msg, headerName)
+	tell application "Mail"
+		try
+			return content of header headerName of msg
+		end try
+	end tell
+	return missing value
+end headerText
+
+on priorityLevel(xPriority, importance, msPriority)
+	if xPriority is not missing value then
+		ignoring case
+			if xPriority begins with "1" or xPriority begins with "2" then return "high"
+			if xPriority begins with "4" or xPriority begins with "5" then return "low"
+		end ignoring
+	end if
+	if importance is not missing value then
+		ignoring case
+			if importance contains "high" then return "high"
+			if importance contains "low" then return "low"
+		end ignoring
+	end if
+	if msPriority is not missing value then
+		ignoring case
+			if msPriority contains "high" then return "high"
+			if msPriority contains "low" then return "low"
+		end ignoring
+	end if
+	return "normal"
+end priorityLevel
 
 on unixNow()
 	return (do shell script "date +%s") as integer

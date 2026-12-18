@@ -1,4 +1,16 @@
 scripts/notary.env
+notary.env
 dist/
 *.p8
+AuthKey*.p8
+*.p12
+*.cer
+*.cert
+*.mobileprovision
+*.provisionprofile
 .DS_Store
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example

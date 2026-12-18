@@ -18,6 +18,25 @@ if CommandLine.arguments.contains("--check-update") {
 
 private let mailBundleID = "com.apple.mail"
 private let showInMenuBarKey = "showInMenuBar"
+private let priorityColoringKey = "priorityColoringEnabled"
+private let highColorKey = "priorityHighColor"
+private let lowColorKey = "priorityLowColor"
+private let launchAtLoginKey = "launchAtLogin"
+
+private let mailColorChoices: [(id: String, title: String)] = [
+    ("red", "Červená"),
+    ("orange", "Oranžová"),
+    ("yellow", "Žlutá"),
+    ("green", "Zelená"),
+    ("blue", "Modrá"),
+    ("purple", "Fialová"),
+    ("gray", "Šedá")
+]
+
+private func storedMailColor(forKey key: String, default id: String) -> String {
+    let value = UserDefaults.standard.string(forKey: key) ?? id
+    return mailColorChoices.contains(where: { $0.id == value }) ? value : id
+}
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
@@ -29,6 +48,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var settingsCheckbox: NSButton?
+    private var priorityCheckbox: NSButton?
+    private var highColorPopup: NSPopUpButton?
+    private var lowColorPopup: NSPopUpButton?
+    private var loginCheckbox: NSButton?
     private let queue = DispatchQueue(label: "cz.samekt.mail-barvy-radku.sync")
     private let stateLock = NSLock()
     private var workerRunning = false
@@ -65,6 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         if mailIsRunning {
             enqueueWork()
+        } else if launchAtLogin {
+            setSummary("Mail neběží")
         } else {
             setSummary("Mail neběží")
             showSettings()
@@ -93,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let toggleTitle = enabled ? "Pozastavit" : "Spustit"
         menu.addItem(item(toggleTitle, #selector(toggleEnabled)))
         menu.addItem(item("Zkontrolovat schránku teď", #selector(checkNow)))
+        menu.addItem(item("Nastavení…", #selector(openSettings)))
 
         let menuBarItem = item("Zobrazovat v horní liště", #selector(toggleMenuBar(_:)))
         menuBarItem.state = showInMenuBar ? .on : .off
@@ -112,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === settingsWindow else { return }
-        if mailIsRunning {
+        if mailIsRunning || launchAtLogin {
             NSApp.setActivationPolicy(.accessory)
         } else {
             NSApp.terminate(nil)
@@ -156,9 +182,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    @objc private func openSettings() {
+        showSettings()
+    }
+
     @objc private func settingsCheckboxChanged(_ sender: NSButton) {
         showInMenuBar = sender.state == .on
         applyMenuBarVisibility()
+    }
+
+    @objc private func priorityCheckboxChanged(_ sender: NSButton) {
+        priorityColoringEnabled = sender.state == .on
+        highColorPopup?.isEnabled = priorityColoringEnabled
+        lowColorPopup?.isEnabled = priorityColoringEnabled
+        scheduleRecolor()
+    }
+
+    @objc private func highColorChanged(_ sender: NSPopUpButton) {
+        highPriorityColor = sender.selectedItem?.representedObject as? String ?? "red"
+        scheduleRecolor()
+    }
+
+    @objc private func lowColorChanged(_ sender: NSPopUpButton) {
+        lowPriorityColor = sender.selectedItem?.representedObject as? String ?? "gray"
+        scheduleRecolor()
+    }
+
+    @objc private func loginCheckboxChanged(_ sender: NSButton) {
+        launchAtLogin = sender.state == .on
+        applyLoginItem()
+    }
+
+    private func scheduleRecolor() {
+        stateLock.lock()
+        forceFull = true
+        stateLock.unlock()
+        enqueueWork()
     }
 
     @objc private func quit() {
@@ -223,7 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func performSync(includeInbox: Bool) {
         guard mailIsRunning else { return }
-        let selectionResult = runAppleScript(selectionScript)
+        let selectionResult = runAppleScript(configuredScript(selectionScript))
         if selectionResult == "off" {
             setSummary("Mail neběží")
             return
@@ -235,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         var summary = "Výběr \(label(from: selectionResult))"
         if includeInbox {
-            let inboxResult = runAppleScript(inboxScript)
+            let inboxResult = runAppleScript(configuredScript(inboxScript))
             if inboxResult == "off" {
                 setSummary("Mail neběží")
                 return
@@ -263,6 +322,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return "error:\(message)"
         }
         return result.stringValue ?? "changed=0"
+    }
+
+    private func configuredScript(_ source: String) -> String {
+        let enabled = priorityColoringEnabled ? "true" : "false"
+        return source
+            .replacingOccurrences(of: "property priorityEnabled : true", with: "property priorityEnabled : \(enabled)")
+            .replacingOccurrences(of: "property highColorName : \"red\"", with: "property highColorName : \"\(highPriorityColor)\"")
+            .replacingOccurrences(of: "property lowColorName : \"gray\"", with: "property lowColorName : \"\(lowPriorityColor)\"")
+    }
+
+    private var priorityColoringEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: priorityColoringKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: priorityColoringKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: priorityColoringKey) }
+    }
+
+    private var highPriorityColor: String {
+        get { storedMailColor(forKey: highColorKey, default: "red") }
+        set { UserDefaults.standard.set(newValue, forKey: highColorKey) }
+    }
+
+    private var lowPriorityColor: String {
+        get { storedMailColor(forKey: lowColorKey, default: "gray") }
+        set { UserDefaults.standard.set(newValue, forKey: lowColorKey) }
+    }
+
+    private var launchAtLogin: Bool {
+        get { UserDefaults.standard.bool(forKey: launchAtLoginKey) }
+        set { UserDefaults.standard.set(newValue, forKey: launchAtLoginKey) }
     }
 
     private func loadScript(_ name: String) -> String {
@@ -309,43 +399,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             statusItem = item
         }
         statusItem?.isVisible = showInMenuBar
-        settingsCheckbox?.state = showInMenuBar ? .on : .off
+        refreshSettingsControls()
         updateIcon()
     }
 
     private func showSettings() {
         NSApp.setActivationPolicy(.regular)
-        if let settingsWindow {
-            settingsCheckbox?.state = showInMenuBar ? .on : .off
-            settingsWindow.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
+        if settingsWindow == nil {
+            buildSettingsWindow()
         }
+        refreshSettingsControls()
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
-        let checkbox = NSButton(
+    private func buildSettingsWindow() {
+        let menuBarBox = NSButton(
             checkboxWithTitle: "Zobrazovat v horní liště",
             target: self,
             action: #selector(settingsCheckboxChanged(_:))
         )
-        checkbox.state = showInMenuBar ? .on : .off
-        settingsCheckbox = checkbox
+        settingsCheckbox = menuBarBox
 
-        let text = NSTextField(wrappingLabelWithString: "Aplikace se spustí, jen když běží Mail, a skončí spolu s ním. Když ikonu schováš, otevři aplikaci znovu a zapni ji tady.")
-        text.preferredMaxLayoutWidth = 340
+        let priorityBox = NSButton(
+            checkboxWithTitle: "Barvit podle priority",
+            target: self,
+            action: #selector(priorityCheckboxChanged(_:))
+        )
+        priorityCheckbox = priorityBox
 
-        let stack = NSStackView(views: [text, checkbox])
+        let highPopup = colorPopup(action: #selector(highColorChanged(_:)))
+        let lowPopup = colorPopup(action: #selector(lowColorChanged(_:)))
+        highColorPopup = highPopup
+        lowColorPopup = lowPopup
+
+        let loginBox = NSButton(
+            checkboxWithTitle: "Spouštět po přihlášení",
+            target: self,
+            action: #selector(loginCheckboxChanged(_:))
+        )
+        loginCheckbox = loginBox
+
+        let text = NSTextField(wrappingLabelWithString: "Vlajka má pořád přednost před prioritou. Aplikace skončí, když zavřeš Mail. Po přihlášení se spustí jen když je tahle volba zapnutá. Schovanou ikonu zapneš tady.")
+        text.preferredMaxLayoutWidth = 400
+
+        let stack = NSStackView(views: [
+            text,
+            menuBarBox,
+            priorityBox,
+            labeledRow("Vysoká priorita", highPopup),
+            labeledRow("Nízká priorita", lowPopup),
+            loginBox
+        ])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 14
+        stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 150),
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 280),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        window.title = "Mail barvy řádku"
+        window.title = "Nastavení"
         window.isReleasedWhenClosed = false
         window.delegate = self
         let content = NSView()
@@ -356,12 +473,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
-            content.widthAnchor.constraint(equalToConstant: 380)
+            content.widthAnchor.constraint(equalToConstant: 440)
         ])
         window.center()
         settingsWindow = window
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func colorPopup(action: Selector) -> NSPopUpButton {
+        let popup = NSPopUpButton()
+        for choice in mailColorChoices {
+            popup.addItem(withTitle: choice.title)
+            popup.lastItem?.representedObject = choice.id
+        }
+        popup.target = self
+        popup.action = action
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        popup.widthAnchor.constraint(equalToConstant: 160).isActive = true
+        return popup
+    }
+
+    private func labeledRow(_ title: String, _ popup: NSPopUpButton) -> NSView {
+        let label = NSTextField(labelWithString: title)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.widthAnchor.constraint(equalToConstant: 140).isActive = true
+        let row = NSStackView(views: [label, popup])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        return row
+    }
+
+    private func refreshSettingsControls() {
+        settingsCheckbox?.state = showInMenuBar ? .on : .off
+        priorityCheckbox?.state = priorityColoringEnabled ? .on : .off
+        highColorPopup?.isEnabled = priorityColoringEnabled
+        lowColorPopup?.isEnabled = priorityColoringEnabled
+        selectColor(highColorPopup, highPriorityColor)
+        selectColor(lowColorPopup, lowPriorityColor)
+        loginCheckbox?.state = launchAtLogin ? .on : .off
+    }
+
+    private func selectColor(_ popup: NSPopUpButton?, _ colorID: String) {
+        guard let popup else { return }
+        for item in popup.itemArray where (item.representedObject as? String) == colorID {
+            popup.select(item)
+            return
+        }
     }
 
     private func observeMail() {
@@ -376,10 +533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func registerWatcher() {
-        let login = SMAppService.mainApp
-        if login.status == .enabled {
-            try? login.unregister()
-        }
+        applyLoginItem()
         do {
             try installLaunchAgent()
         } catch {
@@ -459,6 +613,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private var pausedURL: URL {
         supportDirectory.appendingPathComponent("paused")
+    }
+
+    private func applyLoginItem() {
+        let service = SMAppService.mainApp
+        do {
+            if launchAtLogin {
+                if service.status != .enabled {
+                    try service.register()
+                }
+            } else if service.status == .enabled {
+                try service.unregister()
+            }
+        } catch {
+            setSummary("Přihlášení: \(error.localizedDescription)")
+        }
     }
 
     private func clearPause() {
