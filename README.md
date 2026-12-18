@@ -1,6 +1,6 @@
 # Mail barvy řádku
 
-Aplikace v řádku nabídek podbarví zprávu v Mailu podle barvy vlajky. Po sundání vlajky barvu smaže.
+Aplikace v řádku nabídek podbarví zprávu v Mailu podle barvy vlajky. Po sundání vlajky barvu smaže. Zpráva bez vlajky s vysokou prioritou je červená a s nízkou šedá, dokud si v Nastavení nezvolíš jiné barvy nebo barvení podle priority nevypneš. Vlajka má přednost. V Nastavení jde také zapnout spuštění po přihlášení.
 
 Vybranou zprávu kontroluje každé 2 sekundy, celou příchozí poštu jednou za minutu. Mail kvůli tomu nespouští.
 

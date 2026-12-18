@@ -1,3 +1,7 @@
+property priorityEnabled : true
+property highColorName : "red"
+property lowColorName : "gray"
+
 if application "Mail" is not running then return "off"
 
 tell application "Mail"
@@ -24,6 +28,15 @@ tell application "Mail"
 			else if fIdx is 6 then
 				set targetColor to gray
 			end if
+		else if my priorityEnabled then
+			set level to my priorityLevel(my headerText(msg, "X-Priority"), my headerText(msg, "Importance"), my headerText(msg, "X-MSMail-Priority"))
+			if level is "high" then
+				set targetColor to my colorNamed(my highColorName)
+			else if level is "low" then
+				set targetColor to my colorNamed(my lowColorName)
+			else
+				set targetColor to none
+			end if
 		else
 			set targetColor to none
 		end if
@@ -43,3 +56,47 @@ tell application "Mail"
 	end if
 	return "changed=" & changed
 end tell
+
+on headerText(msg, headerName)
+	tell application "Mail"
+		try
+			return content of header headerName of msg
+		end try
+	end tell
+	return missing value
+end headerText
+
+on colorNamed(colorName)
+	tell application "Mail"
+		if colorName is "red" then return red
+		if colorName is "orange" then return orange
+		if colorName is "yellow" then return yellow
+		if colorName is "green" then return green
+		if colorName is "blue" then return blue
+		if colorName is "purple" then return purple
+		if colorName is "gray" then return gray
+		return none
+	end tell
+end colorNamed
+
+on priorityLevel(xPriority, importance, msPriority)
+	if xPriority is not missing value then
+		ignoring case
+			if xPriority begins with "1" or xPriority begins with "2" then return "high"
+			if xPriority begins with "4" or xPriority begins with "5" then return "low"
+		end ignoring
+	end if
+	if importance is not missing value then
+		ignoring case
+			if importance contains "high" then return "high"
+			if importance contains "low" then return "low"
+		end ignoring
+	end if
+	if msPriority is not missing value then
+		ignoring case
+			if msPriority contains "high" then return "high"
+			if msPriority contains "low" then return "low"
+		end ignoring
+	end if
+	return "normal"
+end priorityLevel
